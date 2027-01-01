@@ -140,7 +140,7 @@ async def commands(core):
                         control["paused"] = text == "/pause"
                         if text == "/resume":
                             control["until"] = 0.0
-                    if text in ("/status", "/pause", "/resume"):
+                    if text in ("/status", "/pause", "/resume"):"/start",
                         await core["notify"](client, status_text(core))
             except Exception:  # never log the URL
                 await asyncio.sleep(10)
