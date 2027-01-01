@@ -5,29 +5,41 @@ import time
 
 import httpx
 
-BREAKEVEN_AFTER, BREAKEVEN_AT = 0.06, 0.012
-PARTIAL_AT = 0.10
-FINAL_TAKE = 0.30
-TRAIL_AFTER, TRAIL = 0.12, 0.05
-STALE_AFTER, STALE_PEAK = 45 * 60, 0.03
+BREAKEVEN_AFTER, BREAKEVEN_AT = 0.04, 0.012
+PARTIAL_AT = 0.06
+FINAL_TAKE = 0.12
+TRAIL_AFTER, TRAIL = 0.07, 0.03
+STALE_AFTER, STALE_PEAK = 8 * 60, 0.02
+# faster entries and shorter holds (override the core settings)
+FAST = {"MIN_LIQUIDITY": 40000.0, "CONFIRM": 60, "MAX_HOLD": 20 * 60}
 LOSS_STREAK, COOLDOWN = 3, 3600
 
 control = {"paused": False, "until": 0.0, "counted": 0}
+rejected = {}
 
 
 def install(core):
     state, num, log = core["state"], core["num"], core["log"]
-    base_qualifies, base_entries = core["qualifies"], core["check_entries"]
+    base_entries = core["check_entries"]
+    core.update(FAST)
 
     def qualifies(pair):
-        if not base_qualifies(pair):
-            return False
         change = pair.get("priceChange") or {}
-        m5 = (pair.get("txns") or {}).get("m5") or {}
-        volume = num((pair.get("volume") or {}).get("h1"))
-        return (0 < num(change.get("h6")) <= 150          # uptrend, not already exploded
-                and volume >= core["liquidity_of"](pair) * 0.2  # real activity vs pool size
-                and num(m5.get("buys")) > num(m5.get("sells")))
+        txns = pair.get("txns") or {}
+        h1, m5 = txns.get("h1") or {}, txns.get("m5") or {}
+        created = num(pair.get("pairCreatedAt"))
+        age = (time.time() - created / 1000) / 3600 if created else -1
+        checks = (
+            ("liquidity", core["liquidity_of"](pair) >= core["MIN_LIQUIDITY"]),
+            ("age", 0.5 <= age <= 168),
+            ("volume", num((pair.get("volume") or {}).get("h1")) >= 10000),
+            ("momentum", 1 <= num(change.get("h1")) <= 80 and 0 < num(change.get("m5")) <= 15),
+            ("trades", num(h1.get("buys")) + num(h1.get("sells")) >= 60),
+            ("buyers", num(m5.get("buys")) > num(m5.get("sells"))))
+        failed = next((name for name, ok in checks if not ok), None)
+        if failed:
+            rejected[failed] = rejected.get(failed, 0) + 1
+        return not failed
 
     async def check_entries(client):
         closed = state["closed"]
@@ -37,7 +49,9 @@ def install(core):
             await core["notify"](client, "⏸ ثلاث خسائر متتالية: إيقاف الدخول ساعة")
         if control["paused"] or time.time() < control["until"]:
             return
+        rejected.clear()
         await base_entries(client)
+        log.info("rejected by: %s", rejected)
 
     async def check_exits(client):
         margin0, probe, lev = core["MARGIN"], core["PROBE"], core["LEVERAGE"]
@@ -140,7 +154,7 @@ async def commands(core):
                         control["paused"] = text == "/pause"
                         if text == "/resume":
                             control["until"] = 0.0
-                    if text in ("/status", "/pause", "/resume"):
+                    if text in ("/start", "/status", "/pause", "/resume"):
                         await core["notify"](client, status_text(core))
             except Exception:  # never log the URL
                 await asyncio.sleep(10)
